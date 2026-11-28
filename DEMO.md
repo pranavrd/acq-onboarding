@@ -94,7 +94,7 @@ Tab 3. Show the STOPPED line and the 8 `DUPLICATES_DETECTED`.
 ## Say these before they ask
 - Synthetic data, a scratch org, never prod.
 - The live eval runs in CI on PRs that touch agent code: real model, a fresh scratch org, keyless auth (GitHub OIDC to Anthropic workload identity federation, no stored API key). It is non-deterministic: a red run means read the uploaded plan and audit log.
-- The agent opens PRs as a GitHub App: a one-hour token limited to this repo with contents and pull-request write. GitHub lets that token merge too, so the ruleset requires 1 approving review and only I bypass it. I opened one real PR as the App; I did not test that its merge is blocked.
+- The agent opens PRs as a GitHub App: a one-hour token limited to this repo with contents and pull-request write. GitHub lets that token merge too, so the ruleset requires 1 approving review and only I bypass it. I opened one real PR as the App and confirmed its merge needs an approval; my admin bypass is what lets me merge.
 - The Salesforce DX MCP server reached end of life on Nov 2. I pinned it. In production I'd use Salesforce's hosted MCP servers with per-user OAuth.
 - No rollback. Everything the load creates is tagged `Source_System__c = AcquiredCo`, so one could be built.
 - `Case.CreatedDate` isn't loaded (it needs Set Audit Fields). Tier loads as raw text, not a normalized picklist.
