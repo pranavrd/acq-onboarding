@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write   # lets the live eval trade GitHub's identity token for a short-lived Anthropic token (no stored key)
 
 jobs:
   validate:
@@ -95,13 +96,23 @@ jobs:
       - name: Live eval (real model, real org reads)
         if: steps.agent.outputs.run == 'true'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Workload identity federation: no API key is stored. The IDs are not secrets, so they are repo variables.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/gha-jwt
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::error::ANTHROPIC_API_KEY is not set, so the live eval cannot run. Add the secret (see README, 'Live eval in CI')."
-            exit 1
-          fi
           set -o pipefail
+          for v in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Repo variable $v is not set, so the live eval cannot authenticate. See README, 'Live eval in CI'."
+              exit 1
+            fi
+          done
+          # GitHub's identity token lives about 5 minutes; fetch it right before the run.
+          curl -sS --fail -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value > "$ANTHROPIC_IDENTITY_TOKEN_FILE"
           pip install --quiet -r agent/requirements.txt
           python agent/plan.py --org ci-scratch --input "$RUNNER_TEMP/out" --plans-dir "$RUNNER_TEMP/plans" \
             --audit-db "$RUNNER_TEMP/audit.sqlite" | tee "$RUNNER_TEMP/plan.log"
