@@ -165,7 +165,7 @@ def write_outputs(plan: dict, run_id: str, meta: dict, out_dir: str = "plans") -
     return d
 
 
-def propose(run_dir, audit, truth_path, repo_root, allow_failed_eval=False, opener=None):
+def propose(run_dir, audit, truth_path, repo_root, allow_failed_eval=False, opener=None, auth=None):
     """Open a PR for the plan, but only if it passes the eval. Returns (status, detail).
 
     A plan that fails the eval is not put in front of a human for approval unless asked for explicitly.
@@ -179,7 +179,7 @@ def propose(run_dir, audit, truth_path, repo_root, allow_failed_eval=False, open
         audit.record("done", "open_pr", {"run_dir": str(run_dir)}, text[-300:], "not opened: eval failed")
         return "blocked", text
     try:
-        url = opener(run_dir, repo_root, eval_summary=text)
+        url = opener(run_dir, repo_root, eval_summary=text, auth=auth)
     except OpenPrError as e:
         audit.record("done", "open_pr", {"run_dir": str(run_dir)}, str(e), "error")
         return "error", str(e)
@@ -190,10 +190,21 @@ def propose(run_dir, audit, truth_path, repo_root, allow_failed_eval=False, open
 async def main_async(args):
     from anthropic import AsyncAnthropic
     from mcp_bridge import READ_ONLY_TOOLS, dx_mcp
+    from open_pr import OpenPrError, resolve_auth
 
+    repo_root = Path(__file__).resolve().parents[1]
+    auth = None
+    if args.open_pr:  # decide who the agent is on GitHub before spending anything on the model
+        try:
+            auth, identity = resolve_auth(args.as_me, repo_root)
+        except OpenPrError as e:
+            sys.exit(f"cannot open a PR: {e}")
     # No key check: the SDK resolves credentials itself (ANTHROPIC_API_KEY, or the profile from `ant auth login`).
     audit = AuditLog(args.audit_db)
     print(f"run_id {audit.run_id}")
+    if args.open_pr:
+        audit.record("startup", "github_identity", {"as_me": args.as_me}, identity, "token never logged")
+        print(f"GitHub identity: {identity}")
     async with dx_mcp(args.org) as (mcp_call, mcp_defs, exposed):
         audit.record("startup", "mcp_server", {"org": args.org}, f"exposed={sorted(exposed)}",
                      f"allowed={sorted(READ_ONLY_TOOLS)}")
@@ -210,7 +221,7 @@ async def main_async(args):
     audit.record("done", "write_plan", {"dir": str(d)}, f"needs_human={len(dispatch.plan['needs_human'])}", "plan written")
     print(f"wrote {d}/plan.json and plan.md | needs human: {len(dispatch.plan['needs_human'])} | tokens {usage['input_tokens']}/{usage['output_tokens']}")
     if args.open_pr:
-        status, detail = propose(d, audit, args.truth, Path(__file__).resolve().parents[1], args.open_pr_anyway)
+        status, detail = propose(d, audit, args.truth, repo_root, args.open_pr_anyway, auth=auth)
         if status == "opened":
             print(f"opened PR: {detail}")
         else:
@@ -233,6 +244,8 @@ def main():
     ap.add_argument("--audit-db", default="agent/audit.sqlite")
     ap.add_argument("--plans-dir", default="plans")
     ap.add_argument("--open-pr", action="store_true", help="propose the plan as a PR (only if it passes the eval)")
+    ap.add_argument("--as-me", action="store_true",
+                    help="open the PR with your own gh login instead of the GitHub App (see README 'Agent GitHub identity')")
     ap.add_argument("--open-pr-anyway", action="store_true", help="open the PR even if the eval fails")
     ap.add_argument("--truth", default="agent/data/truth/truth.json", help="ground truth for the eval, if present")
     asyncio.run(main_async(ap.parse_args()))

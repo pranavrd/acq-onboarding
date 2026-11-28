@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -67,6 +70,59 @@ jobs:
         run: |
           sf plugins install code-analyzer
           sf code-analyzer run --workspace force-app --severity-threshold 2
+
+      # Live agent eval: runs the planning agent against the scratch org and scores its plan against the
+      # golden file. Last on purpose (cheapest gates first, so a PR that fails coverage doesn't spend API money),
+      # and only when something that can change the agent's behaviour changed. It never opens a PR or writes to the org.
+      - name: Does this PR change agent behaviour?
+        id: agent
+        run: |
+          if git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -E '^agent/(plan|tools|mcp_bridge|eval_plan)\.py$|^agent/evals/|^agent/data/generate\.py$|^agent/requirements\.txt$|^force-app/'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Live eval skipped: no agent, eval or org-metadata files changed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Seed the scratch org (existing customers)
+        if: steps.agent.outputs.run == 'true'
+        run: |
+          python agent/data/generate.py --out "$RUNNER_TEMP/out" --truth "$RUNNER_TEMP/truth"
+          sf org assign permset --name Acquisition_Onboarding --target-org ci-scratch
+          sf data upsert bulk --sobject Account --file "$RUNNER_TEMP/truth/existing_accounts.csv" \
+            --external-id External_Id__c --target-org ci-scratch --wait 10
+
+      - name: Live eval (real model, real org reads)
+        if: steps.agent.outputs.run == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::ANTHROPIC_API_KEY is not set, so the live eval cannot run. Add the secret (see README, 'Live eval in CI')."
+            exit 1
+          fi
+          set -o pipefail
+          pip install --quiet -r agent/requirements.txt
+          python agent/plan.py --org ci-scratch --input "$RUNNER_TEMP/out" --plans-dir "$RUNNER_TEMP/plans" \
+            --audit-db "$RUNNER_TEMP/audit.sqlite" | tee "$RUNNER_TEMP/plan.log"
+          plan=$(ls -d "$RUNNER_TEMP"/plans/*/ | head -1)
+          set +e
+          python agent/eval_plan.py "${plan}plan.json" --truth "$RUNNER_TEMP/truth/truth.json" | tee "$RUNNER_TEMP/eval.txt"
+          status=${PIPESTATUS[0]}
+          { echo '### Live agent eval'; echo; echo '```'; cat "$RUNNER_TEMP/eval.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Upload the plan, eval report and audit log
+        if: always() && steps.agent.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/plans
+            ${{ runner.temp }}/eval.txt
+            ${{ runner.temp }}/plan.log
+            ${{ runner.temp }}/audit.sqlite
+          if-no-files-found: warn
 
       - name: Delete scratch org
         if: always()
