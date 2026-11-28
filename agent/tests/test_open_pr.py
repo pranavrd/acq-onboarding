@@ -1,9 +1,11 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 AGENT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AGENT))
@@ -48,7 +50,7 @@ class OpenPrTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake_gh(self, cmd, cwd):
+    def fake_gh(self, cmd, cwd, env=None):
         self.gh_calls.append(cmd)
         return "https://github.com/o/r/pull/9\n"
 
@@ -116,6 +118,69 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn(f"plan/{RUN_ID}", git(self.work, "branch", "--list"))
         self.assertEqual(self.gh_calls, [])
 
+    def plan_with_fields(self, fields):
+        (self.run_dir / "plan.json").write_text(json.dumps({**PLAN, "proposed_new_fields": fields}))
+
+    def test_proposed_new_fields_ride_along_as_new_files_and_are_listed_in_the_body(self):
+        self.plan_with_fields([
+            {"object": "Account", "field_api_name": "Legacy_Health_Score__c", "type": "Number(3,0)", "reason": "score"},
+            {"object": "Account", "field_api_name": "Bad", "type": "Number(3,0)", "reason": "no __c suffix"}])
+        self.open()
+        base = "force-app/main/default"
+        self.assertEqual(sorted(self.remote_files()), sorted([
+            f"A\tplans/{RUN_ID}/plan.json", f"A\tplans/{RUN_ID}/plan.md",
+            f"A\t{base}/objects/Account/fields/Legacy_Health_Score__c.field-meta.xml",
+            f"A\t{base}/permissionsets/Acq_Fields_{RUN_ID}.permissionset-meta.xml"]))
+        body = self.gh_calls[0][self.gh_calls[0].index("--body") + 1]
+        self.assertIn("`Account.Legacy_Health_Score__c`", body)
+        self.assertIn("Merging deploys them to production", body)
+        self.assertIn("not generated", body)
+        self.assertIn("`Account.Bad`", body)
+
+    def test_a_field_that_already_exists_on_main_is_not_regenerated(self):
+        git(self.work, "checkout", "-q", "main")
+        f = self.work / "force-app/main/default/objects/Account/fields/Legacy_Health_Score__c.field-meta.xml"
+        f.parent.mkdir(parents=True)
+        f.write_text("<CustomField/>")
+        git(self.work, "add", "force-app")
+        git(self.work, "commit", "-q", "-m", "field")
+        git(self.work, "push", "-q", "origin", "main")
+        git(self.work, "checkout", "-q", "feature")
+        self.plan_with_fields([{"object": "Account", "field_api_name": "Legacy_Health_Score__c", "type": "Number(3,0)", "reason": "score"}])
+        self.open()
+        self.assertEqual(len(self.remote_files()), 2)
+        self.assertIn("already exists", self.gh_calls[0][self.gh_calls[0].index("--body") + 1])
+
+    def test_with_an_app_identity_every_remote_step_uses_its_remote_and_env_and_the_pr_is_scoped_to_the_repo(self):
+        from gh_auth import Auth
+        auth = Auth(env={"GH_TOKEN": "app-token"}, remote=str(self.origin), repo="o/r", identity="github-app/x", secrets=("app-token",))
+        seen = []
+        url = open_plan_pr(self.run_dir, self.work, run=lambda cmd, cwd, env=None: (seen.append((cmd, env)) or "https://github.com/o/r/pull/3\n"), auth=auth)
+        self.assertEqual(url, "https://github.com/o/r/pull/3")
+        (cmd, env), = seen
+        self.assertEqual(env["GH_TOKEN"], "app-token")
+        self.assertEqual(cmd[cmd.index("--repo") + 1], "o/r")
+        self.assertEqual(sorted(self.remote_files()), [f"A\tplans/{RUN_ID}/plan.json", f"A\tplans/{RUN_ID}/plan.md"])
+        self.assertEqual(len(git(self.work, "worktree", "list").splitlines()), 1)
+        self.assertEqual(git(self.work, "branch", "--show-current"), "feature")
+
+    def test_errors_never_contain_the_token(self):
+        from gh_auth import Auth
+        auth = Auth(env={}, remote="/nonexistent/tok-123-secret", repo="o/r", secrets=("tok-123-secret",))
+        with self.assertRaises(OpenPrError) as cm:
+            open_plan_pr(self.run_dir, self.work, run=self.fake_gh, auth=auth)
+        self.assertNotIn("tok-123-secret", str(cm.exception))
+        self.assertEqual(self.gh_calls, [])
+
+    def test_without_the_app_configured_it_refuses_unless_the_owner_opts_in(self):
+        from open_pr import resolve_auth
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_FILE"):
+                os.environ.pop(k, None)
+            with self.assertRaisesRegex(OpenPrError, "--as-me"):
+                resolve_auth(False, self.work)
+        self.assertEqual(resolve_auth(True, self.work)[0], None)
+
     def test_body_says_the_agent_cannot_merge_and_truncates_the_list(self):
         body = build_body(PLAN, RUN_ID, "RESULT: PASS")
         self.assertIn("cannot merge", body)
@@ -150,7 +215,7 @@ class ProposeTest(unittest.TestCase):
         self.audit.close()
         self.t.cleanup()
 
-    def opener(self, run_dir, root, eval_summary=None):
+    def opener(self, run_dir, root, eval_summary=None, auth=None):
         self.calls.append(eval_summary)
         return "https://github.com/o/r/pull/1"
 
