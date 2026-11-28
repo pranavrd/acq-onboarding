@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PermissionSet xmlns="http://soap.sforce.com/2006/04/metadata">
+    <description>Field access for the new fields proposed by planning run 604c7509c5a9. No system permissions.</description>
+    <hasActivationRequired>false</hasActivationRequired>
+    <label>Acq Fields 604c7509c5a9</label>
+    <fieldPermissions>
+        <editable>true</editable>
+        <field>Account.Legacy_Health_Score__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+</PermissionSet>

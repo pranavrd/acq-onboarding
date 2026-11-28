@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Legacy_Health_Score__c</fullName>
+    <label>Legacy Health Score</label>
+    <description>Acquired company's 0-100 health score has no org equivalent and could support churn and CS analysis (proposed by planning run 604c7509c5a9)</description>
+    <precision>3</precision>
+    <scale>0</scale>
+    <required>false</required>
+    <trackTrending>false</trackTrending>
+    <type>Number</type>
+</CustomField>
