@@ -28,9 +28,10 @@ ALL_FIELDS = {
 class FakeOrg:
     """A stateful stand-in for git + the sf CLI: creates on first upsert, updates on the second, runs a fake trigger."""
 
-    def __init__(self, plan_on_main, core_ids, scratch=("dev-scratch",), hide=(), fail_ids=(), break_trigger=False):
+    def __init__(self, plan_on_main, core_ids, scratch=("dev-scratch",), hide=(), fail_ids=(), break_trigger=False,
+                 break_after=None):
         self.plan_on_main, self.scratch, self.hide = plan_on_main, set(scratch), set(hide)
-        self.fail_ids, self.break_trigger = set(fail_ids), break_trigger
+        self.fail_ids, self.break_trigger, self.break_after = set(fail_ids), break_trigger, break_after
         self.state = {"Account": {c: {"Source_System__c": "Core"} for c in core_ids}, "Contact": {}, "Case": {}}
         self.calls, self.jobs, self.n = [], {}, 0
 
@@ -44,6 +45,8 @@ class FakeOrg:
                 return (0, self.plan_on_main, "") if self.plan_on_main is not None else (128, "", "not found")
             return 0, "", ""
         key = tuple(cmd[1:3])
+        if key == ("data", "upsert") and self.break_after and len(self.upserts()) > self.break_after[0]:
+            return 1, json.dumps({"status": 1, "name": "Error", "message": self.break_after[1]}), ""
         if key == ("org", "list"):
             return self.ok({"scratchOrgs": [{"alias": a, "username": a + "@x.com"} for a in self.scratch],
                             "nonScratchOrgs": [{"alias": "prod-jwt"}]})
@@ -113,6 +116,12 @@ class FakeOrg:
 
     def query(self, q):
         s = self.state
+        m = re.match(r"SELECT External_Id__c, Source_System__c FROM (\w+) WHERE External_Id__c IN \((.*)\)$", q)
+        if m:
+            ids = re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(2))
+            recs = [{"attributes": {}, "External_Id__c": i, "Source_System__c": s[m.group(1)][i].get("Source_System__c")}
+                    for i in ids if i in s[m.group(1)]]
+            return self.ok({"records": recs})
         acq = lambda obj: [r for r in s[obj].values() if r.get("Source_System__c") == "AcquiredCo"]  # noqa: E731
         m = re.search(r"FROM (Account|Contact|Case) WHERE Source_System__c = 'AcquiredCo'$", q)
         if m:
@@ -238,7 +247,46 @@ class ExecuteTest(unittest.TestCase):
         (self.plan_dir / "plan.json").write_text(json.dumps(bad))
         self.assertRefused(PlanError, self.org(plan_on_main=json.dumps(bad)))
 
+    def test_acquired_id_that_collides_with_a_core_account_is_refused_before_any_write(self):
+        rows = self.loaded_rows()
+        victim = rows["accounts"][0]["External_Id__c"]
+        org = self.org()
+        org.state["Account"][victim] = {"Source_System__c": "Core"}  # a Core account already owns this id
+        self.assertRefused(GateError, org)
+
+    def test_dedupe_target_that_is_not_in_the_org_is_refused(self):
+        bad = copy.deepcopy(self.plan)
+        bad["dedupe_matches"][0]["existing_external_id"] = "CORE-99999"
+        (self.plan_dir / "plan.json").write_text(json.dumps(bad))
+        with self.assertRaisesRegex(GateError, "dedupe target"):
+            self.go(self.org(plan_on_main=json.dumps(bad)), apply=True)
+
+    def test_plan_mapping_a_column_the_export_lacks_is_refused_not_mislabeled(self):
+        bad = copy.deepcopy(self.plan)
+        next(m for m in bad["mappings"] if m["source"] == "contacts.phone")["source"] = "contacts.phone_number"
+        (self.plan_dir / "plan.json").write_text(json.dumps(bad))
+        org = self.org(plan_on_main=json.dumps(bad))
+        with self.assertRaisesRegex(PlanError, "phone_number"):
+            self.go(org, apply=True)
+        self.assertEqual(org.upserts(), [])
+
     # ---- failure handling
+    def test_failure_after_the_gates_is_audited_and_leaves_a_report(self):
+        from execute import ExecError
+        org = self.org(break_after=(1, "No authorization found"))  # accounts load, the contact job then fails
+        with self.assertRaisesRegex(ExecError, "No authorization found"):
+            self.go(org, apply=True)
+        self.assertIn("failed", self.decisions())
+        d = sorted(self.rec.iterdir(), key=lambda p: p.stat().st_mtime)[-1]
+        self.assertIn("FAILED after the gates passed", (d / "reconciliation.md").read_text())
+
+    def test_a_timed_out_job_is_not_treated_as_finished(self):
+        from execute import ExecError
+        org = self.org(break_after=(0, "The operation timed out. Run: sf data upsert resume --job-id 750000000000001"))
+        with self.assertRaisesRegex(ExecError, "timed out"):
+            self.go(org, apply=True)
+        self.assertEqual(org.upserts(), ["Account"])  # the one failed attempt; nothing after it ran
+
     def test_failed_parent_rows_stop_the_run_before_children_load(self):
         from load_rules import read_exports, transform
         a, c, k = read_exports(self.out)

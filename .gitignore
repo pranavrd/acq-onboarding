@@ -2,6 +2,7 @@
 server.key
 server.crt
 *.key
+*.pem
 .env
 
 # Salesforce
@@ -21,3 +22,6 @@ agent/data/truth/
 
 agent/.venv/
 agent/data/load/
+
+# Bulk results hold full record data (names, emails, phones)
+reconciliation/*/bulk/

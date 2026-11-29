@@ -33,6 +33,14 @@ class GateError(RuntimeError):
     pass
 
 
+class ExecError(RuntimeError):
+    """The run failed after its gates passed; some rows may already be in the org."""
+
+
+# An sf error that names a Bulk job is only a finished job (with failed rows) if the job is not still running.
+UNFINISHED = re.compile(r"timed out|timeout|still running|in progress|resume", re.IGNORECASE)
+
+
 class SfError(RuntimeError):
     def __init__(self, message, data=None):
         super().__init__(message)
@@ -111,6 +119,40 @@ def gate_schema(org, sf, loadable):
         raise GateError("; ".join(problems))
 
 
+def _existing(sf, org, obj, ids):
+    """{lower-cased External_Id__c: Source_System__c} for the ids that already exist in the org."""
+    found, ids = {}, sorted(set(ids))
+    for i in range(0, len(ids), 200):
+        lst = ",".join("'" + x.replace("\\", "\\\\").replace("'", "\\'") + "'" for x in ids[i:i + 200])
+        q = f"SELECT External_Id__c, Source_System__c FROM {obj} WHERE External_Id__c IN ({lst})"
+        for r in sf.json("data", "query", "--query", q, "--target-org", org)["records"]:
+            found[(r.get("External_Id__c") or "").lower()] = r.get("Source_System__c")
+    return found
+
+
+def gate_ids(org, sf, result):
+    """No row may upsert onto a record that is not already ours, and every merge target must be a real Core account.
+
+    External_Id__c is one namespace for the whole org: an acquired id equal to a Core id would overwrite that Core
+    record, and a dedupe target that does not exist would orphan the contacts and cases re-parented to it.
+    """
+    problems = []
+    for f in FILES:
+        obj = OBJECT[f]
+        found = _existing(sf, org, obj, [o["External_Id__c"] for o in result["rows"][f]])
+        clash = sorted(i for i, src in found.items() if src != SOURCE_SYSTEM)
+        if clash:
+            problems.append(f"{len(clash)} {obj} id(s) already belong to records not loaded by this migration "
+                            f"(e.g. {clash[:5]}); upserting would overwrite them")
+    targets = set(result["merged"]["accounts"].values())
+    found = _existing(sf, org, "Account", targets)
+    bad = sorted(t for t in targets if t.lower() not in found or found[t.lower()] == SOURCE_SYSTEM)
+    if bad:
+        problems.append(f"{len(bad)} dedupe target(s) are not existing Core accounts in the org (e.g. {bad[:5]})")
+    if problems:
+        raise GateError("; ".join(problems))
+
+
 # ------------------------------------------------------------------ load
 def _find_job_id(result):
     for path in (("jobInfo", "id"), ("id",), ("jobId",)):
@@ -133,13 +175,17 @@ def _read_csv(path):
 def load_object(sf, org, sobject, file, workdir):
     """Upsert one object; returns {job_id, processed, created, updated, failed, failures:[{id,error}]}."""
     try:
-        res = sf.json("data", "upsert", "bulk", "--sobject", sobject, "--file", str(file),
-                      "--external-id", "External_Id__c", "--target-org", org, "--wait", "10")
-    except SfError as e:  # a job with failed rows can surface as an error; the job still exists
-        if not e.data:
+        job = _find_job_id(sf.json("data", "upsert", "bulk", "--sobject", sobject, "--file", str(file),
+                                   "--external-id", "External_Id__c", "--target-org", org, "--wait", "10"))
+    except SfError as e:
+        # A job with failed rows can surface as an error; the job still exists. Anything else (auth, a timeout with the
+        # job still running) is a real failure and keeps its own message.
+        if not e.data or UNFINISHED.search(str(e)):
             raise
-        res = e.data
-    job = _find_job_id(res)
+        try:
+            job = _find_job_id(e.data)
+        except SfError:
+            raise e from None
     results = sf.json("data", "bulk", "results", "--job-id", job, "--target-org", org, cwd=str(workdir))
     created = updated = 0
     if results.get("successFilePath"):
@@ -260,12 +306,31 @@ def _execute(audit, plan_dir, org, repo_root, apply, input_dir, load_dir, report
         step("gate", str(e)[:400], "refused")
         raise
 
+    loads = {}
+    try:
+        return _after_gates(step, sf, plan, plan_id, exec_id, org, apply, input_dir, load_dir, out_dir, loads)
+    except (GateError, PlanError) as e:
+        step("gate", str(e)[:400], "refused")
+        raise
+    except Exception as e:  # nothing may fail silently once rows can be in the org: audit it and leave a report
+        step("failed", f"{type(e).__name__}: {e}"[:400], "failed")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        done = {f: {k: v for k, v in ld.items() if k in ("job_id", "created", "updated", "failed")} for f, ld in loads.items()}
+        (out_dir / "reconciliation.md").write_text(
+            f"# Reconciliation `{exec_id}`\n\n**FAILED after the gates passed: {type(e).__name__}: {e}**\n\n"
+            f"Jobs completed before the failure (rows may already be in `{org}`): {json.dumps(done)}\n")
+        raise ExecError(f"{type(e).__name__}: {e} (jobs so far: {json.dumps(done)}; see {out_dir})") from e
+
+
+def _after_gates(step, sf, plan, plan_id, exec_id, org, apply, input_dir, load_dir, out_dir, loads):
     (out_dir / "bulk").mkdir(parents=True, exist_ok=True)  # only after every gate has passed
     accounts, contacts, cases = read_exports(input_dir)
     result = transform(plan, accounts, contacts, cases)
     paths = write_load_files(result, load_dir)
     step("transform", json.dumps({"in": result["in"], "loaded": {f: len(result["rows"][f]) for f in FILES},
                                   "rejected": len(result["rejected"]), "merged": len(result["merged"]["accounts"])}), "ok")
+    gate_ids(org, sf, result)
+    step("gate", "no loaded id belongs to another record; merge targets are Core accounts", "passed")
 
     if not apply:
         text = render_report(exec_id, plan_id, org, "DRY RUN (nothing written to any org)", result, {}, [])
@@ -274,7 +339,7 @@ def _execute(audit, plan_dir, org, repo_root, apply, input_dir, load_dir, report
         print(text)
         return 0
 
-    loads, stopped = {}, None
+    stopped = None
     for f in FILES:
         if f not in paths:
             continue
@@ -301,7 +366,6 @@ def _execute(audit, plan_dir, org, repo_root, apply, input_dir, load_dir, report
     print(text)
     return 0 if ok else 1
 
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan", required=True, help="plans/<run_id>")
@@ -314,6 +378,8 @@ def main():
         sys.exit(run_executor(args.plan, args.org, root, args.apply, args.input))
     except (GateError, PlanError, SfError) as e:
         sys.exit(f"REFUSED: {e}")
+    except ExecError as e:
+        sys.exit(f"FAILED (some rows may be in the org): {e}")
 
 
 if __name__ == "__main__":
