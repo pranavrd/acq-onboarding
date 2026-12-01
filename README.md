@@ -4,6 +4,8 @@ Salesforce DevOps portfolio project: a gated release pipeline plus a read-only o
 
 Full plan: `../05-salesforce/14-acq-onboarding-roadmap.md`. Schedule: `../05-salesforce/15-technical-round-60min-5-day-plan.md`.
 
+Architecture diagrams (end to end, the plan, CI and release, the load): see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Status (Day 1, Nov 24)
 - [x] SFDX project skeleton, scratch org definition
 - [x] `External_Id__c`, `Source_System__c` (Account, Contact, Case), `Source_Priority__c` (Case)
