@@ -6,9 +6,10 @@ Usage:
   python scripts/compliance_gate.py --all                       # every file under force-app
 
 Fails (exit 1) and prints file:line for each violation:
-  - userPermissions enabled for ModifyAllData, ViewAllData, AuthorApex, ManageUsers
+  - userPermissions enabled for ModifyAllData, ViewAllData, AuthorApex, ManageUsers and other user/permission
+    administration rights, and objectPermissions with modifyAllRecords/viewAllRecords,
     in *.permissionset-meta.xml and *.profile-meta.xml
-  - sharingModel set to ReadWrite on Account, Contact or Case in *.object-meta.xml
+  - sharingModel set to ReadWrite, ReadWriteTransfer or FullAccess on Account, Contact or Case in *.object-meta.xml
 """
 import argparse
 import re
@@ -16,11 +17,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-RISKY_PERMS = {"ModifyAllData", "ViewAllData", "AuthorApex", "ManageUsers"}
+RISKY_PERMS = {"ModifyAllData", "ViewAllData", "AuthorApex", "ManageUsers", "ManageInternalUsers", "ResetPasswords",
+               "ManageProfilesPermissionsets", "AssignPermissionSets", "ManageRoles"}
+RISKY_OBJECT_FLAGS = ("modifyAllRecords", "viewAllRecords")  # object-level equivalents of ModifyAllData/ViewAllData
 SHARING_OBJECTS = {"Account", "Contact", "Case"}
 
 PERM_BLOCK = re.compile(r"<userPermissions>(.*?)</userPermissions>", re.DOTALL)
-SHARING = re.compile(r"<(sharingModel|externalSharingModel)>\s*ReadWrite\s*</\1>")
+OBJECT_BLOCK = re.compile(r"<objectPermissions>(.*?)</objectPermissions>", re.DOTALL)
+# Case and Lead also have ReadWriteTransfer; FullAccess is the widest model.
+SHARING = re.compile(r"<(sharingModel|externalSharingModel)>\s*(ReadWriteTransfer|ReadWrite|FullAccess)\s*</\1>")
 
 
 def line_of(text: str, pos: int) -> int:
@@ -36,13 +41,22 @@ def check_permissions(path: Path, text: str):
             yield f"{path}:{line_of(text, m.start())}: risky permission {name.group(1)} enabled"
 
 
+def check_object_permissions(path: Path, text: str):
+    for m in OBJECT_BLOCK.finditer(text):
+        block = m.group(1)
+        obj = re.search(r"<object>\s*(\w+)\s*</object>", block)
+        for flag in RISKY_OBJECT_FLAGS:
+            if re.search(rf"<{flag}>\s*true\s*</{flag}>", block):
+                yield f"{path}:{line_of(text, m.start())}: {flag} enabled on {obj.group(1) if obj else '?'}"
+
+
 def check_sharing(path: Path, text: str):
     # Account.object-meta.xml -> object name is the first part of the file name
     obj = path.name.split(".")[0]
     if obj not in SHARING_OBJECTS:
         return
     for m in SHARING.finditer(text):
-        yield f"{path}:{line_of(text, m.start())}: {m.group(1)} set to ReadWrite on {obj}"
+        yield f"{path}:{line_of(text, m.start())}: {m.group(1)} set to {m.group(2)} on {obj}"
 
 
 def changed_files(diff_range: str):
@@ -71,7 +85,8 @@ def main() -> int:
             continue
         name = p.name
         if name.endswith((".permissionset-meta.xml", ".profile-meta.xml")):
-            violations += list(check_permissions(p, p.read_text()))
+            text = p.read_text()
+            violations += list(check_permissions(p, text)) + list(check_object_permissions(p, text))
         elif name.endswith(".object-meta.xml"):
             violations += list(check_sharing(p, p.read_text()))
 

@@ -8,6 +8,7 @@ Decisions implemented (see DECISIONS.md):
   4. near-duplicates of existing Core accounts are merged: not inserted, their contacts/cases re-parented
 """
 import csv
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def _convert(target, value):
             n = float(v)
         except ValueError:
             n = 0
-        if n <= 0:
+        if not math.isfinite(n) or n <= 0:
             return "", "not a positive number; loaded blank"
         return str(int(n)), None
     if target == "Case.Status":
@@ -106,6 +107,10 @@ def transform(plan: dict, accounts: list, contacts: list, cases: list) -> dict:
     rejected, warnings = [], []
     dedupe = {d["acq_account_id"]: d["existing_external_id"] for d in plan.get("dedupe_matches", [])}
     reparented = {"contacts": 0, "cases": 0}
+    for file, rows in data.items():  # a mapped column the export does not have is a plan error, not a bad row
+        missing = sorted(src for src in loadable if src.startswith(file + ".") and rows and src.split(".", 1)[1] not in rows[0])
+        if missing:
+            raise PlanError(f"plan maps column(s) that {file}.csv does not have: {missing}")
 
     def reject(file, id_, reason):
         rejected.append({"file": file, "id": id_, "reason": reason})
@@ -156,6 +161,8 @@ def transform(plan: dict, accounts: list, contacts: list, cases: list) -> dict:
             id_, parent = r[fid], r[parent_col]
             if not id_.strip():
                 reject(f"{file}.csv", id_, "blank source id")
+            elif not parent.strip():
+                reject(f"{file}.csv", id_, "orphaned: no parent account id")
             elif id_ in shared_ids:
                 reject(f"{file}.csv", id_, "source id shared by more than one row")
             elif parent not in all_account_ids:

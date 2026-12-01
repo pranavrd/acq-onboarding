@@ -168,6 +168,28 @@ class TransformTest(unittest.TestCase):
             self.assertIn("Account.External_Id__c", Path(paths["cases"]).read_text().splitlines()[0])
             self.assertIn("External_Id__c", Path(paths["accounts"]).read_text().splitlines()[0])
 
+    # ---- regressions from review
+    def test_non_finite_revenue_loads_blank_instead_of_crashing(self):
+        accounts = [dict(self.accounts[0], acq_account_id="Z1", company_name="Zed", annual_revenue=v, employee_count="nan")
+                    for v in ("NaN", "Infinity", "1e400")]
+        for i, a in enumerate(accounts):
+            a["acq_account_id"] = f"Z{i}"
+        out = transform(self.plan, accounts, [], [])
+        self.assertEqual({o["AnnualRevenue"] for o in out["rows"]["accounts"]}, {""})
+
+    def test_mapped_column_missing_from_the_export_is_a_plan_error(self):
+        plan = copy.deepcopy(self.plan)
+        next(m for m in plan["mappings"] if m["source"] == "contacts.phone")["source"] = "contacts.phone_number"
+        with self.assertRaisesRegex(PlanError, "phone_number"):
+            transform(plan, self.accounts, self.contacts, self.cases)
+
+    def test_children_with_a_blank_parent_are_rejected_even_if_a_blank_id_account_exists(self):
+        blank = dict(self.accounts[0], acq_account_id="", company_name="No id")
+        contact = dict(self.contacts[0], acq_contact_id="C-BLANK", acq_account_id="")
+        out = transform(self.plan, [blank, self.accounts[1]], [contact], [])
+        self.assertEqual(out["rows"]["contacts"], [])
+        self.assertIn("no parent account id", [r["reason"] for r in out["rejected"] if r["id"] == "C-BLANK"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

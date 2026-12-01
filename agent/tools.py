@@ -3,6 +3,7 @@
 Everything here is read-only and deterministic: no network, no writes outside the plan output.
 """
 import csv
+import math
 import re
 from collections import Counter
 from difflib import SequenceMatcher
@@ -87,7 +88,8 @@ class LocalTools:
 
         def not_positive_number(v):
             try:
-                return float(v) <= 0
+                n = float(v)
+                return not math.isfinite(n) or n <= 0
             except (TypeError, ValueError):
                 return True
 
@@ -200,6 +202,24 @@ def validate_plan(plan) -> list[str]:
             c = item.get("confidence") if isinstance(item, dict) else None
             if not isinstance(c, (int, float)) or isinstance(c, bool) or not 0 <= c <= 1:
                 errors.append(f"{section}[{i}].confidence must be a number between 0 and 1")
+    # Every item must carry the keys finalize_plan and render_markdown read; the API does not enforce the schema.
+    for section in ("mappings", "dedupe_matches", "proposed_new_fields", "data_quality_issues"):
+        required = SUBMIT_PLAN_DEF["input_schema"]["properties"][section]["items"]["required"]
+        if section == "data_quality_issues":  # count/row_ids are optional everywhere they are read
+            required = ["file", "kind", "action"]
+        items = plan.get(section)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            errors.append(f"{section} must be a list")
+            continue
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
+                errors.append(f"{section}[{i}] must be an object")
+                continue
+            missing = [k for k in required if k not in item]
+            if missing:
+                errors.append(f"{section}[{i}] is missing {missing}")
     if not plan.get("mappings"):
         errors.append("mappings must not be empty")
     return errors

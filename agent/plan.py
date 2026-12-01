@@ -91,7 +91,11 @@ class Dispatcher:
             if errors:
                 self._log(step, name, {"keys": sorted(args)}, "; ".join(errors), "rejected: invalid plan")
                 return "Plan rejected: " + "; ".join(errors), True
-            self.plan = finalize_plan(args)
+            try:
+                self.plan = finalize_plan(args)
+            except (KeyError, TypeError, AttributeError) as e:
+                self._log(step, name, {"keys": sorted(args)}, f"malformed plan: {e!r}", "rejected: invalid plan")
+                return f"Plan rejected: malformed plan ({e!r})", True
             self._log(step, name, {"mappings": len(args["mappings"]), "dedupe": len(args["dedupe_matches"])},
                       f"needs_human={len(self.plan['needs_human'])}", "plan accepted")
             return "Plan accepted.", False

@@ -96,6 +96,13 @@ class ToolsTest(unittest.TestCase):
         self.assertTrue(validate_plan(bad))
         self.assertTrue(validate_plan({"mappings": []}))
 
+    def test_items_missing_required_keys_are_rejected_not_crashed_on(self):
+        plan = {"mappings": [{"source": "a.b", "confidence": 0.9}], "dedupe_matches": [], "proposed_new_fields": [],
+                "data_quality_issues": [{"file": "x", "kind": "k"}], "notes": "n"}
+        errors = validate_plan(plan)
+        self.assertTrue(any("mappings[0] is missing" in e and "target" in e for e in errors), errors)
+        self.assertTrue(any("data_quality_issues[0] is missing" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
