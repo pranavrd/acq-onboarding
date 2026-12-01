@@ -253,6 +253,8 @@ class ExecuteTest(unittest.TestCase):
         org = self.org()
         org.state["Account"][victim] = {"Source_System__c": "Core"}  # a Core account already owns this id
         self.assertRefused(GateError, org)
+        self.assertFalse(list(self.rec.glob("*/bulk")), "a refused run must not create its bulk directory")
+        self.assertFalse(self.load.exists() and any(self.load.iterdir()), "a refused run must not write load files")
 
     def test_dedupe_target_that_is_not_in_the_org_is_refused(self):
         bad = copy.deepcopy(self.plan)

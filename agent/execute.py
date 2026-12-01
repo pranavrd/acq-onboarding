@@ -323,14 +323,14 @@ def _execute(audit, plan_dir, org, repo_root, apply, input_dir, load_dir, report
 
 
 def _after_gates(step, sf, plan, plan_id, exec_id, org, apply, input_dir, load_dir, out_dir, loads):
-    (out_dir / "bulk").mkdir(parents=True, exist_ok=True)  # only after every gate has passed
     accounts, contacts, cases = read_exports(input_dir)
     result = transform(plan, accounts, contacts, cases)
-    paths = write_load_files(result, load_dir)
     step("transform", json.dumps({"in": result["in"], "loaded": {f: len(result["rows"][f]) for f in FILES},
                                   "rejected": len(result["rejected"]), "merged": len(result["merged"]["accounts"])}), "ok")
     gate_ids(org, sf, result)
     step("gate", "no loaded id belongs to another record; merge targets are Core accounts", "passed")
+    (out_dir / "bulk").mkdir(parents=True, exist_ok=True)  # only after every gate has passed
+    paths = write_load_files(result, load_dir)
 
     if not apply:
         text = render_report(exec_id, plan_id, org, "DRY RUN (nothing written to any org)", result, {}, [])
@@ -365,6 +365,7 @@ def _after_gates(step, sf, plan, plan_id, exec_id, org, apply, input_dir, load_d
          "ok" if ok else "mismatch")
     print(text)
     return 0 if ok else 1
+
 
 def main():
     ap = argparse.ArgumentParser()
