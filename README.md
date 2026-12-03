@@ -1,89 +1,141 @@
 # acq-onboarding
 
-Salesforce DevOps portfolio project: a gated release pipeline plus a read-only onboarding agent for moving an acquired company's accounts, contacts and cases into a Customer Success org.
+A gated Salesforce release pipeline, plus a read-only AI agent that plans the migration of an acquired company's accounts, contacts and cases into a Customer Success org.
 
-Full plan: `../05-salesforce/14-acq-onboarding-roadmap.md`. Schedule: `../05-salesforce/15-technical-round-60min-5-day-plan.md`.
+The agent proposes a plan. A person approves it by merging a pull request. A deterministic executor loads it, and refuses anything that has not been approved. All data in this repository is synthetic.
 
-Architecture diagrams (end to end, the plan, CI and release, the load): see [ARCHITECTURE.md](ARCHITECTURE.md).
+- [Architecture](ARCHITECTURE.md): diagrams of the whole system, planning, CI and release, and the load
+- [Load decisions](DECISIONS.md): how ambiguous source data is handled
+- [Demo walkthrough](DEMO.md): the main flows, with commands
 
-## Status (Day 1, Nov 24)
-- [x] SFDX project skeleton, scratch org definition
-- [x] `External_Id__c`, `Source_System__c` (Account, Contact, Case), `Source_Priority__c` (Case)
-- [x] Permission set `Acquisition_Onboarding` (field access only)
-- [x] `CasePriorityNormalizer`, `CaseSourceTrigger`, tests
-- [x] Deployed to a scratch org; 6/6 tests pass; org-wide coverage 100% (Nov 24)
-- [x] Second deploy reports "No changes to deploy" (idempotent, Nov 25)
+## Components
 
-## Day 2 (Nov 25)
-- [x] `scripts/compliance_gate.py` (tested locally and in CI)
-- [x] `scripts/check_coverage.py` (tested in CI)
-- [x] `.github/workflows/pr.yml`: JWT login, scratch org, deploy, Apex tests, coverage gate, Code Analyzer all green in CI
-- [x] `.github/workflows/deploy.yml`: JWT login to prod, check-only validate, quick deploy green in CI
-- [x] JWT via External Client Apps in both orgs, GitHub secrets set
-- [x] Repo on GitHub; ruleset on `main` requires a PR and the `validate` check
-- [x] Clean PR went green and merged
-- [x] `ModifyAllData` PR failed at the compliance gate, merge blocked, then closed
+| Path | Purpose |
+| --- | --- |
+| `force-app/` | Salesforce metadata: source-tracking and external ID fields, `Customer_Tier__c`, the `Acquisition_Onboarding` permission set, and a Case trigger that normalizes priority |
+| `.github/workflows/pr.yml` | Pull request validation: scratch org, deploy, Apex tests, coverage gate, compliance gate, Code Analyzer, live agent eval |
+| `.github/workflows/deploy.yml` | Release on merge to `main`: JWT login, check-only validation, quick deploy |
+| `scripts/` | Compliance gate (blocks risky permissions) and coverage gate |
+| `agent/plan.py` | Planning agent: tool loop over the Claude Messages API |
+| `agent/eval_plan.py` | Scores a plan against a golden mapping and seeded ground truth |
+| `agent/open_pr.py`, `new_fields.py`, `gh_auth.py` | Opens the plan as a pull request, generates metadata for proposed fields, authenticates as a GitHub App |
+| `agent/execute.py`, `load_rules.py` | Loads an approved plan into a scratch org and reconciles the result |
+| `agent/data/generate.py` | Deterministic synthetic exports: 500 accounts, 1,000 contacts, 800 cases, with seeded duplicates and bad rows |
 
-## Day 3 (Nov 26)
-- [x] `agent/data/generate.py`: deterministic synthetic exports (500 accounts, 1,000 contacts, 800 cases) with seeded duplicates, bad rows, an unmappable column and messy tiers; ground truth kept out of the agent's reach in `agent/data/truth/`
-- [x] `agent/audit.py`: append-only SQLite audit log; UPDATE and DELETE blocked by triggers
-- [x] `agent/tools.py`: read-only CSV tools, fuzzy matcher (24/25 seeded duplicates, 0 false positives), plan validation, "needs human" computed in code
-- [x] `agent/mcp_bridge.py`: pinned `@salesforce/mcp@0.30.15`, one named org, `data,orgs` toolsets, allowlist of one tool (`run_soql_query`); org, directory and Tooling API arguments are set in code and hidden from the model
-- [x] `agent/plan.py`: Messages API loop; every call allowlisted, SELECT-only SOQL, audited; writes `plans/<run_id>/plan.json` + `plan.md`
-- [x] Offline tests pass (count under Day 4), no API key or network needed; run in CI
-- [x] MCP bridge verified live against `dev-scratch`: read-only SOQL works, `DELETE` is denied and audited, 50 Core accounts present
-- [x] Live run against `dev-scratch` (Nov 26): Sonnet 5.5, 13 tool calls, 68.5k/7.6k tokens (about $0.21). Dedupe 24/24 correct, 0 wrong, missed 1 seeded duplicate. First version named only 2 of 69 seeded bad rows (it could only sample), and guessed an `On Hold` case status the org does not have
-- [x] Fixes from that run: `profile_quality` tool (exact counts and ids, verified against ground truth), picklist-value query hint, structured `count`/`row_ids` on data-quality entries
-- [x] Re-run after the fixes (run `0e37ac3f75ca`, about $0.22): mappings 23/23, dedupe precision 100% / recall 96%, data-quality counts 8/8 exact
-- [x] Golden-mapping eval (`agent/eval_plan.py`, `agent/evals/golden_mapping.json`): scores a plan against all 23 export columns and the seeded ground truth. Gates: mapping accuracy >= 90%, zero *confident* wrong mappings, dedupe precision >= 95% and recall >= 90%, every data-quality kind exact. Two real plans are kept as fixtures (a baseline that passes, the first weak run that fails); 12 tests mutate them to prove each gate trips
-- [x] Live eval in CI (green on PR #11 on Nov 28 after fixing the federation subject: mappings 23/23, dedupe 100%/96% missing `ACQ-A-00021`, data quality 8/8, PASS, 69.6k/9.0k tokens; locally 15 tool calls, 48.9k/8.6k): the `validate` job now runs the real agent against the CI scratch org and scores the plan with `eval_plan.py` when a PR touches the agent, the eval, the generator, `requirements.txt` or `force-app/`; it runs last (cheapest gates first), writes the report to the job summary and uploads the plan and audit log. Authenticates by workload identity federation, no stored key (setup under 'Live eval in CI' below); if the repo variables are missing the job fails with a message rather than skipping. Offline gate-logic tests still run on every PR
-- [x] Plan opened as a PR by the agent (`agent/open_pr.py`, `python agent/plan.py --org dev-scratch --open-pr`). Tested against real git (bare remote) and run live once (PR #5, from plan `0e37ac3f75ca`): exactly 2 files, author `planning-agent`, eval report in the body, merge blocked until `validate` passes, checkout untouched, no leftover branch or worktree. Limits, each covered by a test: adds exactly `plans/<run_id>/plan.json` and `plan.md` on a new `plan/<run_id>` branch, built in a throwaway `git worktree` so the developer's checkout is never touched; never force-pushes, never overwrites an existing remote branch, never merges (merging the PR is the human approval). A plan that fails the eval is not proposed unless `--open-pr-anyway`.
-- [x] Plan PR carries new-field metadata (unit-tested; the files generated from a real live plan, `Account.Legacy_Health_Score__c`, passed a check-only deploy to `dev-scratch`; no PR opened with them yet): `agent/new_fields.py` turns `proposed_new_fields` into field XML and a field-level-security permission set from fixed templates (the model never writes XML). Allowlisted types (Text, Number, Checkbox, Date, DateTime, Email, Phone, Url) and objects (Account, Contact, Case), max 5 per plan; anything else, or a field already on `main`, is skipped and listed in the PR body. New files only. **Merging such a PR deploys the fields to production through `deploy.yml`.** The load step does not load into new fields yet: a plan that maps a column to one is still refused (fail-closed)
-- [x] Safer GitHub credential (used against real GitHub on Nov 28: the App opened PR #12 from a fresh plan, authored by `acq-onboarding-planner[bot]`, closed unmerged as a test; the ruleset blocked its merge without approval): `agent/gh_auth.py` mints a one-hour GitHub App installation token limited to this repo with `contents:write` + `pull_requests:write`, checks that GitHub did not grant more, and runs git and gh with only that token (not the owner's keychain, ssh key, global git config or stored `gh` login). `--open-pr` now refuses without it unless you pass `--as-me`. Setup is below. It does not stop the agent merging: see the ruleset note
+## Safety model
 
-Run: `python3 -m venv agent/.venv && agent/.venv/bin/pip install -r agent/requirements.txt`, log in once with `ant auth login` (or put `ANTHROPIC_API_KEY` in `.env`; the SDK uses either), then
-`agent/.venv/bin/python agent/plan.py --org dev-scratch`.
+**Planning is read-only.**
+- The agent has local CSV tools and a single org tool, `run_soql_query`, restricted to `SELECT`. The org, directory and API arguments are set in code and hidden from the model.
+- The ground truth used for scoring is out of the agent's reach.
+- Every tool call is allowlisted and recorded in an append-only SQLite audit log; database triggers block updates and deletes.
 
-## Day 4 (Nov 27): the load step
-Decisions are in `DECISIONS.md`. Re-planned after `Customer_Tier__c` existed (new plan `6a34d427a9a4`, PR #8, eval PASS, tier -> `Customer_Tier__c` at 0.95); the old plan dropped tier.
-- [x] `agent/load_rules.py`: pure transform. Fail-closed: a plan that maps a column to a field the executor has no rule for is refused. Every row ends up loaded, merged into Core, or rejected with a reason; no loaded row can point at a rejected parent (tested against the seeded data)
-- [x] `agent/execute.py`: dry run by default, `--apply` to write. Gates before any write: plan is on `origin/main` and equals the local copy; org is a scratch org (prod and the Dev Hub refused, verified against the real org list); every target field exists and is visible (verified against the real `dev-scratch`). Parents first, a failed parent stops the children, every step is audited, a reconciliation report is written
-- [x] Reconciliation verifies against the org itself, not just the job results: counts per object tagged `AcquiredCo`, children re-parented to Core, no `AcquiredCo` case without a Priority (proves the trigger fired)
-- [x] 72 offline tests at Day 4 (93 now, with the new-field, GitHub-App and opener tests), including a stateful fake Salesforce: apply, second run creates 0 and updates all, gates refuse before any write, failed parents stop the run, a trigger that did not fire is caught
-- [x] Dry run against the real plan (`6a34d427a9a4`, merged): 462 accounts load, 23 merge into Core, 956 contacts, 753 cases, 106 rows rejected with reasons. Wrote nothing
-- [x] Real `--apply` against `dev-scratch` (Nov 27). The job-id parsing and the `Account.External_Id__c` relationship header both worked on real Bulk output. Found that the org's own **Contact duplicate rule** rejects 8 contacts (`DUPLICATES_DETECTED`; the synthetic names come from only 400 combinations). Reported as rejected by the org, never bypassed
-- [x] Real run 2 created the 753 cases; real run 3 **created 0 records** and updated 462 accounts, 948 contacts and 753 cases (idempotent on the real org). All 6 checks verified in the org on both: counts tagged `AcquiredCo`, 56 contacts and 44 cases re-parented to Core, no case without a Priority. Spot-checks: the 7 unrecognized priorities landed as Medium, case statuses are only New/Working/Escalated, all 50 Core accounts untouched
-- [x] Design fix from that run: only a rejected *account* stops the run (contacts and cases have no children); rows the org rejects are reported and the expected counts exclude them
-- Not built: rollback (the `Source_System__c = 'AcquiredCo'` tag keeps it possible), loads to anything but scratch orgs, volume tuning
+**Plans are evaluated before they are proposed.** The eval requires mapping accuracy of at least 90%, no confident wrong mappings, duplicate precision of at least 95% and recall of at least 90%, and exact counts for every data-quality issue. A failing plan is not opened as a pull request unless `--open-pr-anyway` is passed.
 
-## Agent GitHub identity (GitHub App)
-Why: logged in as the owner, `gh` lets the agent do anything the owner can. With the App, its PRs are authored by `<app>[bot]`, its token lasts an hour and covers one repo, and the owner's keychain, ssh key and `gh` login are never used.
+**Pull requests are narrow.** A plan PR adds the plan files and any generated field metadata on a new `plan/<run_id>` branch, built in a temporary worktree. It never force-pushes, overwrites a remote branch or merges.
 
-One-time setup (you do this; about 5 minutes):
-1. GitHub > Settings > Developer settings > GitHub Apps > New GitHub App. Name `acq-onboarding-planner`, any homepage URL, **uncheck Webhook active**. Repository permissions: **Contents: Read and write**, **Pull requests: Read and write** (Metadata: read is added automatically). Nothing else. "Only on this account".
-2. On the App page, **Generate a private key** (a `.pem` downloads). `mkdir -p ~/.config/acq-onboarding && mv ~/Downloads/<file>.pem ~/.config/acq-onboarding/planner.pem && chmod 600 ~/.config/acq-onboarding/planner.pem`. The code refuses a key other users can read.
-3. Install App > install on **Only select repositories** > `acq-onboarding`. The number at the end of the installation URL (`.../settings/installations/<number>`) is the installation id. The App id is on the App's page.
-4. Put `GH_APP_ID`, `GH_APP_INSTALLATION_ID`, `GH_APP_PRIVATE_KEY_FILE` in `.env` (gitignored; see `.env.example`).
-5. `agent/.venv/bin/python agent/plan.py --org dev-scratch --open-pr` prints `GitHub identity: github-app/<slug>, token expires ...` and records it in the audit log.
+**New fields come from templates.** The model never writes XML. Proposed fields are limited to Account, Contact and Case, a fixed list of types and at most five per plan, with a permission set that grants field access only. Merging such a PR deploys the fields to production. The executor does not yet load into them and refuses a plan that maps a column to one.
 
-**What the token cannot stop:** GitHub lets any token that can push a branch also merge a PR, so the limit has to come from the ruleset. On Nov 28 the `Main Protection` ruleset was changed to require **1 approving review**, with the repository admin role as a bypass actor for pull requests only so the owner's own PRs still merge. The App is not in the bypass list. Verified by the owner on the App's PR #12 (Nov 28): the merge needs 1 approval, and the admin bypass lets the owner merge.
+**Loading is gated.**
+- Dry run by default; `--apply` is required to write.
+- The plan must be on `origin/main` and match the local copy.
+- The target must be a scratch org. Production and the Dev Hub are refused.
+- Every target field must exist and be visible.
+- No row may upsert onto a record that this migration did not create, and every merge target must be an existing Core account.
+- Accounts load first, then contacts and cases, as upserts on `External_Id__c`, so reruns do not create duplicates.
+- Results are verified by querying the org, and written to a reconciliation report.
+
+## Results
+
+Measured on the synthetic data set.
+
+| | |
+| --- | --- |
+| Column mappings | 23/23 correct |
+| Duplicate detection | 100% precision, 96% recall |
+| Data-quality counts | 8/8 exact |
+| Cost per planning run | about $0.22 |
+| Records loaded into a scratch org | 462 accounts (23 more merged into existing ones), 948 contacts, 753 cases |
+| Rerunning the load | 0 records created |
+
+The org's own Contact duplicate rule rejected 8 contacts. They are reported as rejected and the rule is not bypassed.
+
+## Getting started
+
+Requires the Salesforce CLI (Node 22), Python 3 and a Dev Hub.
+
+```bash
+python3 -m venv agent/.venv && agent/.venv/bin/pip install -r agent/requirements.txt
+```
+```bash
+python3 agent/data/generate.py
+```
+```bash
+sf org create scratch --definition-file config/project-scratch-def.json --alias dev-scratch --duration-days 7
+```
+```bash
+sf project deploy start --target-org dev-scratch && sf org assign permset --name Acquisition_Onboarding --target-org dev-scratch
+```
+```bash
+sf data upsert bulk --sobject Account --file agent/data/truth/existing_accounts.csv --external-id External_Id__c --target-org dev-scratch --wait 10
+```
+
+Authenticate to Anthropic with `ant auth login`, or set `ANTHROPIC_API_KEY` in `.env`. Then plan:
+
+```bash
+agent/.venv/bin/python agent/plan.py --org dev-scratch
+```
+
+Load an approved plan (add `--apply` to write):
+
+```bash
+python3 agent/execute.py --plan plans/<run_id> --org dev-scratch
+```
+
+Run the offline tests (no API key or network needed):
+
+```bash
+agent/.venv/bin/python -m unittest discover -s agent/tests
+```
+
+## GitHub App identity
+
+`--open-pr` authenticates as a GitHub App rather than with a personal login. The token lasts one hour, covers only this repository with `contents:write` and `pull_requests:write`, and is rejected by the code if GitHub grants more. Pass `--as-me` to use your own `gh` login instead.
+
+1. Create a GitHub App with the webhook disabled and repository permissions **Contents: Read and write** and **Pull requests: Read and write**.
+2. Generate a private key, store it outside the repository and restrict it: `chmod 600 <key>.pem`.
+3. Install the App on this repository only.
+4. Set `GH_APP_ID`, `GH_APP_INSTALLATION_ID` and `GH_APP_PRIVATE_KEY_FILE` in `.env` (see `.env.example`).
+
+A token that can push a branch can also merge a pull request, so merging is restricted by the branch ruleset: `main` requires the `validate` check and one approving review. Repository admins can bypass the review for pull requests; the App cannot.
 
 ## Live eval in CI
-The `validate` job runs the real agent only when a PR changes `agent/plan.py`, `tools.py`, `mcp_bridge.py`, `eval_plan.py`, `agent/evals/`, `agent/data/generate.py`, `agent/requirements.txt` or `force-app/`. It seeds the CI scratch org with the 50 Core accounts, runs `plan.py` (read-only, no PR), then `eval_plan.py` against ground truth regenerated from the fixed seed. Cost about $0.22 per run.
-- Credentials: **no stored key.** The job uses Anthropic Workload Identity Federation: it trades GitHub's one-job identity token for a 10-minute Anthropic token (the SDK does the exchange when it finds `ANTHROPIC_IDENTITY_TOKEN_FILE`). One-time setup in the Claude Console > Settings > Workload identity > Connect workload > **GitHub Actions**. Workspace `sf-ci-eval` (own spend limit). Service account `ci-live-eval`, a member of `sf-ci-eval` only, lowest role that can call the Messages API. Federation rule: subject pattern `repo:pranavrd@34604452/acq-onboarding@1472492426:pull_request` (exact, no `*`; this repo uses GitHub's immutable subject claim, so the plain `repo:owner/name:pull_request` form is rejected with a bare 401. Check yours: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`), CEL `claims.event_name == "pull_request"`, claims `repository_owner=pranavrd`, `repository=pranavrd/acq-onboarding`, `repository_owner_id=34604452`, audience `https://api.anthropic.com`, enabled in `sf-ci-eval` only, scope `workspace:developer`, lifetime 600. Then set four repo *variables* (IDs, not secrets): `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_WORKSPACE_ID` (`gh variable set <name>`). A denied exchange only says "Authentication failed"; the console's authentication history page shows the reason. Only PR runs match, so a manual `workflow_dispatch` run would be denied until a second rule is added. Docs: platform.claude.com/docs/en/manage-claude/wif-providers/github-actions. If the variables are missing the job fails with that message.
-- Exposure: a PR run's identity is `repo:<owner>/<repo>:pull_request`, so the rule cannot be pinned to `main`, and a PR from this repo can edit the workflow and obtain a token. What the rule limits is what that token can do (one workspace, spend limit, 10 minutes). Fine for a one-owner repo; with other contributors, run the eval from a GitHub environment with required reviewers and match `...:environment:<name>`. Fork PRs get no identity token at all.
-- Non-deterministic: the model can fail an eval it passed yesterday (the first live run did). A red run means look at the uploaded plan and audit log, not rerun until green. After one clean run, add the check to the ruleset's required checks if you want it blocking beyond `validate`.
 
-## Known tradeoffs
-- `@salesforce/mcp` reached end of life on 2026-11-02. It is pinned and still installs. Production would use Salesforce's hosted MCP servers with per-user OAuth.
-- The DX MCP server has no read-only mode, so read-only comes from server flags plus the allowlist in `mcp_bridge.py` and `plan.py`.
+When a pull request changes the agent, the eval, the data generator, `requirements.txt` or `force-app/`, the `validate` job runs the real agent against the CI scratch org and scores the plan. The report is added to the job summary, and the plan and audit log are uploaded.
 
-## Gotchas hit (good interview material)
-- `sf` CLI crashed on Node 20.20; fixed by using Node 22 in CI.
-- Dev Hub authenticated through an External Client App can't be replicated by scratch org signup; CI sets `SF_SCRATCH_SIGNUP_CONNECTED_APP=PlatformCLI` and a callback URL for creation only.
-- Classic branch protection API returns 404 for rulesets; use `/rules/branches/main`.
-- Metadata-deployed custom fields have no field-level security for anyone until a permission set grants it. Describe, SOQL and Bulk upsert hide them (error: "does not match an External ID"), while Apex tests still pass because Apex runs in system mode. After creating a scratch org run `sf org assign permset --name Acquisition_Onboarding --target-org dev-scratch`.
-- Bulk API wants LF line endings; Python's `csv` writes CRLF unless `lineterminator="\n"`.
-- The org's own duplicate rules apply to Bulk loads: `DUPLICATES_DETECTED` rejects individual rows. Report them; do not bypass an org's governance. A rejected parent must stop its children, a rejected leaf must not stop anything.
+No API key is stored. The job exchanges GitHub's OIDC token for a short-lived Anthropic token using [workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions):
 
-Only claim what is checked off.
+1. In the Claude Console, create a dedicated workspace with a spend limit and a service account that can only call the Messages API.
+2. Add a GitHub Actions federation rule with audience `https://api.anthropic.com`, an exact subject for this repository's pull requests, and the condition `claims.event_name == "pull_request"`.
+3. Set the repository variables `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_WORKSPACE_ID`. The job fails if they are missing.
+
+Notes:
+- Repositories using GitHub's immutable subject claim need the `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` form. Check with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`.
+- A pull request from a branch in this repository can edit the workflow and obtain a token. The workspace limits and 10-minute lifetime bound what it can do. With more contributors, run the eval from a GitHub environment with required reviewers. Fork pull requests receive no identity token.
+- The model is not deterministic. Investigate a failed eval using the uploaded plan and audit log.
+- Only pull request runs match the rule; a manual workflow run is denied.
+
+## Limitations
+
+- Loads target scratch orgs only. There is no rollback, although every loaded record is tagged `Source_System__c = 'AcquiredCo'`.
+- Load volume has not been tuned.
+- `Case.CreatedDate` is not loaded, and customer tier is stored as the raw source text.
+- `@salesforce/mcp` reached end of life on 2026-11-02 and is pinned to 0.30.15. A production system should use Salesforce's hosted MCP servers with per-user OAuth.
+- The DX MCP server has no read-only mode; read-only access is enforced by server flags and the allowlist in `mcp_bridge.py` and `plan.py`.
+
+## Troubleshooting
+
+- The `sf` CLI crashed on Node 20.20. CI uses Node 22.
+- If the Dev Hub is authenticated through an External Client App, scratch org creation needs `SF_SCRATCH_SIGNUP_CONNECTED_APP=PlatformCLI` and `SF_SCRATCH_SIGNUP_CALLBACK_URL=http://localhost:1717/OauthRedirect`.
+- Custom fields deployed as metadata are hidden until a permission set grants field-level security. Bulk upsert then fails with "does not match an External ID", while Apex tests still pass because they run in system mode.
+- Bulk API expects LF line endings; set `lineterminator="\n"` with Python's `csv` module.
+- Repository rulesets are not visible through the classic branch protection API; use `/rules/branches/main`.
