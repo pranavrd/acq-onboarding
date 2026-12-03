@@ -1,8 +1,6 @@
 # Architecture
 
-Four diagrams of how the project fits together. GitHub renders them. Drawn from the Eraser.io export and corrected against the code on Dec 1.
-
-The one rule behind all of it: the agent proposes, a human approves by merging, and plain code loads. Nothing the model produces is trusted to write.
+The agent proposes, a person approves by merging, and deterministic code loads. The model never writes to an org.
 
 ## 1. End to end
 
@@ -116,8 +114,11 @@ flowchart TB
   PRE -- "any gate fails" --> BLOCKED["Refuse: no writes"]
   SC -- "fails" --> BLOCKED
   FLD -- "fails" --> BLOCKED
+  IDS["ID gate: no ID collides with another record,<br/>merge targets are existing Core accounts"]
   FLD --> RULES["load_rules.py<br/>every row: loaded, merged into Core, or rejected with a reason"]
-  RULES --> DRY{"--apply?"}
+  RULES --> IDS
+  IDS -- "fails" --> BLOCKED
+  IDS --> DRY{"--apply?"}
   DRY -- "no (default)" --> DRYREPORT["Dry run report, nothing written"]
   DRY -- "yes" --> ACC["1. Accounts<br/>Bulk upsert on External_Id__c"]
   ACC -- "a rejected account stops the run" --> HALT["Stop and report"]
